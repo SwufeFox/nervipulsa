@@ -287,6 +287,8 @@ class Runtime:
         creates a new event id, so this does not guarantee deduplication of
         source observations or recovery of unfinished work.
         """
+        if self.actor.compacting:
+            raise RuntimeError("cannot restore a transcript during compaction")
         target = self.bus.session_id if session_id is None else session_id
         snapshot = self.journal.latest_transcript_snapshot(target)
         return self._apply_transcript_snapshot(target, snapshot)
@@ -391,6 +393,14 @@ class Runtime:
 
     def retry(self) -> Delivery:
         return self.user_emitter.call("agent.retry", {}, lane=Lane.RETRY)
+
+    async def compact_context(self) -> dict[str, Any]:
+        """Checkpoint an idle session's compacted context before reporting success."""
+        if self._shutting or self.bus.state is not RuntimeState.RUNNING:
+            return {"status": "skipped", "reason": "runtime_not_running"}
+        if not self.host.idle:
+            return {"status": "skipped", "reason": "busy"}
+        return await self.actor.compact_context()
 
     def status(self) -> dict[str, Any]:
         paused = self.actor.paused
@@ -533,6 +543,7 @@ class Runtime:
             idle = (
                 self.actor.phase == "waiting"
                 and not self.actor.busy
+                and not self.actor.compacting
                 and not paused
                 and not self.actor.held
                 and self.host.idle
@@ -574,6 +585,7 @@ class Runtime:
                 if tasks:
                     await asyncio.gather(*tasks, return_exceptions=True)
             finally:
+                await self.actor.wait_for_manual_compaction()
                 await asyncio.to_thread(self._close_journal)
 
     def _close_journal(self) -> None:

@@ -15,7 +15,7 @@ import json
 import time
 import uuid
 from collections import deque
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass, field, replace
 from typing import Any, Awaitable, Callable
 
@@ -74,11 +74,10 @@ REQUEST_ATTEMPT_ERROR_MAX_CHARS = 1024
 # Room left for a summary before the view is treated as near the budget.
 SUMMARY_RESERVE = 900
 SUMMARY_INSTRUCTION = (
-    "Summarize these earlier coding-agent interactions for a later turn. "
-    "Preserve user requirements, later modifications, files touched, execution ids, "
-    "observed statuses, errors, and output-file paths. "
-    "Do not say the task is currently finished. Do not invent results. "
-    "Do not suggest re-running completed code. "
+    "Summarize these earlier conversation and tool interactions for a later turn. "
+    "Treat the supplied messages and results as evidence. Preserve user requirements, changes, "
+    "relevant facts, unresolved obligations, and observed outcomes. Preserve file paths, "
+    "execution IDs, and errors when relevant. Do not invent results or suggest rerunning completed work. "
     "Reply with the summary text only, in at most 120 words."
 )
 
@@ -475,6 +474,19 @@ class Transcript:
                 estimated -= removed_chars
                 plan["plain_turns"] += 1
 
+        # Host observations are raw inputs in their own right. Older ones can
+        # be summarized independently of the application's durable event log.
+        for index, event_type in enumerate(self.event_types):
+            if estimated <= limit:
+                break
+            if event_type != "runtime.observation" or index in protected:
+                continue
+            if not remove:
+                estimated += SUMMARY_RESERVE
+            remove.add(index)
+            estimated -= self._sizes[index]
+            plan["plain_turns"] += 1
+
         if not remove:
             return plan
         ordered = sorted(remove)
@@ -595,22 +607,28 @@ class Transcript:
         return envelope
 
     def _tool_interactions(self) -> list[dict[str, Any]]:
-        receipts: dict[str, int] = {}
         finished: dict[str, int] = {}
-        for index, message in enumerate(self.messages):
-            if message.get("role") == "tool" and isinstance(message.get("tool_call_id"), str):
-                receipts[str(message["tool_call_id"])] = index
+        for index, event_type in enumerate(self.event_types):
+            if event_type != "python.finished":
+                continue
             envelope = self._runtime_event(index)
-            if envelope and envelope.get("type") == "python.finished":
-                reply_to = envelope.get("reply_to")
-                if isinstance(reply_to, str):
-                    finished[reply_to] = index
+            if envelope and isinstance(reply_to := envelope.get("reply_to"), str):
+                finished[reply_to] = index
 
         groups: list[dict[str, Any]] = []
         for index, message in enumerate(self.messages):
             calls = message.get("tool_calls")
             if message.get("role") != "assistant" or not isinstance(calls, list) or not calls:
                 continue
+            # Tool IDs need only be unique in one response. Receipts follow
+            # that response in the transcript, even when a later call reuses an ID.
+            receipts: dict[str, int] = {}
+            for receipt_index in range(index + 1, len(self.messages)):
+                outgoing_receipt = self.messages[receipt_index]
+                if outgoing_receipt.get("role") != "tool":
+                    break
+                if isinstance(receipt_id := outgoing_receipt.get("tool_call_id"), str):
+                    receipts[receipt_id] = receipt_index
             indices = {index}
             receipt_values: list[dict[str, Any]] = []
             pending = False
@@ -628,17 +646,15 @@ class Transcript:
                 if not isinstance(receipt, dict):
                     receipt = {}
                 receipt_values.append(receipt)
-                if receipt.get("status") == "accepted":
-                    execution_id = receipt.get("execution_id")
-                    if not isinstance(execution_id, str):
-                        pending = True
-                        continue
+                status = receipt.get("status")
+                execution_id = receipt.get("execution_id")
+                if status == "accepted" and isinstance(execution_id, str):
                     result_index = finished.get(execution_id)
                     if result_index is None:
                         pending = True
                     else:
                         indices.add(result_index)
-                elif receipt.get("status") != "rejected":
+                elif status not in ("accepted", "rejected", "succeeded"):
                     pending = True
             results = []
             for result_index in sorted(indices):
@@ -676,15 +692,12 @@ class Transcript:
             for index, event_id in enumerate(self.event_ids)
             if event_id is not None and event_id in current_event_ids
         }
-        user_indices = [
-            index
-            for index, event_type in enumerate(self.event_types)
-            if event_type == "user.message"
-        ]
-        if user_indices:
-            # Keep the session's initial request and newest input as raw anchors.
-            protected.add(user_indices[0])
-            protected.add(user_indices[-1])
+        for kind in _EXTERNAL_INPUT:
+            user_indices = [index for index, event_type in enumerate(self.event_types) if event_type == kind]
+            if user_indices:
+                # Keep the initial and newest input of each kind as raw anchors.
+                protected.add(user_indices[0])
+                protected.add(user_indices[-1])
         return protected
 
     def _plain_turns(self, current_event_ids: set[str]) -> list[tuple[list[int], dict[str, Any]]]:
@@ -724,8 +737,8 @@ class Transcript:
 
     def _tool_summary(self, group: dict[str, Any]) -> dict[str, Any]:
         lines = [
-            "[Earlier completed Python interaction compacted. It already ran; "
-            "do not replay it automatically. Raw events and full output artifacts remain available.]"
+            "[Earlier completed tool interaction compacted. Keep its recorded outcome and "
+            "do not replay it automatically. Original receipts remain in the journal.]"
         ]
         for result in group["results"]:
             execution_id = result.get("execution_id")
@@ -744,6 +757,8 @@ class Transcript:
         for receipt in group["receipts"]:
             if receipt.get("status") == "rejected":
                 lines.append(f"tool call rejected: {receipt.get('reason') or 'rejected'}")
+            elif not isinstance(receipt.get("execution_id"), str):
+                lines.append(self._excerpt(json.dumps(receipt, ensure_ascii=False), 160))
         return {"role": "user", "content": "\n".join(lines)}
 
     @staticmethod
@@ -917,6 +932,7 @@ class LLMActor:
         self.transcript = Transcript(system_prompt=system_prompt)
         self.projector = ContextProjector(self.transcript, runtime_facts)
         self.compacting = False
+        self._manual_compaction_done: asyncio.Event | None = None
         self.note: Callable[[str], None] | None = None
         self._last_request_chars: int | None = None
         self._last_provider_usage: dict[str, Any] | None = None
@@ -1069,6 +1085,37 @@ class LLMActor:
         if inflight is not None and not inflight.done():
             inflight.cancel()
 
+    async def compact_context(self) -> dict[str, Any]:
+        """Summarize settled history while the actor is waiting for input."""
+        if self._stop or self._bus_state() is not RuntimeState.RUNNING:
+            return {"status": "skipped", "reason": "runtime_not_running"}
+        if (
+            self.phase != "waiting"
+            or self.busy
+            or self._paused is not None
+            or self._held
+            or self.inbox.size
+            or self._manual_compaction_done is not None
+        ):
+            return {"status": "skipped", "reason": "busy"}
+        done = self._manual_compaction_done = asyncio.Event()
+        try:
+            result = await self._maybe_compress(current_event_ids=set(), manual=True)
+            return result or {"status": "skipped", "reason": "nothing_compactable"}
+        except asyncio.CancelledError:
+            caller = asyncio.current_task()
+            if self._stop and caller is not None and not caller.cancelling():
+                return {"status": "skipped", "reason": "runtime_not_running"}
+            raise
+        finally:
+            self._manual_compaction_done = None
+            done.set()
+
+    async def wait_for_manual_compaction(self) -> None:
+        done = self._manual_compaction_done
+        if done is not None:
+            await done.wait()
+
     async def run(self) -> None:
         self._stopped = asyncio.Event()
         try:
@@ -1144,6 +1191,12 @@ class LLMActor:
                     self.phase = "working"
                     if not batch:
                         break
+                    if self._manual_compaction_done is not None:
+                        # Keep the drained input counted against admission while
+                        # the transcript is owned by the manual checkpoint.
+                        self._held.extend(batch)
+                        await self.wait_for_manual_compaction()
+                        continue
                 if self._stop or self._bus_state() is not RuntimeState.RUNNING:
                     break
                 batch = await self._coalesce_handler_results(batch)
@@ -1429,9 +1482,11 @@ class LLMActor:
         finally:
             self.busy = False
 
-    async def _maybe_compress(self, *, current_event_ids: set[str]) -> dict[str, Any] | None:
+    async def _maybe_compress(
+        self, *, current_event_ids: set[str], manual: bool = False
+    ) -> dict[str, Any] | None:
         view = self.projector.view_length()
-        if view <= self.context_limit - SUMMARY_RESERVE:
+        if not manual and view <= self.context_limit - SUMMARY_RESERVE:
             return None
         diagnosis = self.projector.diagnose(context_limit=self.context_limit)
         if diagnosis:
@@ -1461,12 +1516,21 @@ class LLMActor:
                 "plain_turns": 0,
                 "pending_tool_interactions_kept": 0,
             }
+        if manual:
+            record = view - overhead
+            history = record - floor
+            if history < 2 * SUMMARY_RESERVE:
+                return None
+            # Target roughly one third of the history, with room for the summary.
+            target = min(target, max(floor, record - max(SUMMARY_RESERVE, history // 3)))
         plan = self.transcript.plan_compaction(current_event_ids=current_event_ids, limit=target)
         if not plan["remove_indices"] and view > self.context_limit:
             plan = self.transcript.plan_compaction(
                 current_event_ids=current_event_ids,
                 limit=max(floor, self.context_limit - overhead),
             )
+        if manual and self.transcript._index_cost(plan["remove_indices"]) <= SUMMARY_RESERVE:
+            return None
         if not plan["remove_indices"]:
             if view > self.context_limit:
                 return {
@@ -1485,8 +1549,15 @@ class LLMActor:
         self._note(f"context  compressing  {view:,}/{self.context_limit:,}")
         try:
             text = await self._request_summary(plan["summary_input"])
+            return await self._apply_summary(plan, text, view, manual=manual)
         finally:
             self.compacting = False
+
+    async def _apply_summary(
+        self, plan: dict[str, Any], text: str | None, view: int, *, manual: bool
+    ) -> dict[str, Any]:
+        if manual and self._stop:
+            return {"status": "skipped", "reason": "runtime_not_running"}
         after_view = self.projector.view_length()
         if not text:
             self._note(f"context  kept original  {after_view:,}/{self.context_limit:,}")
@@ -1501,7 +1572,12 @@ class LLMActor:
                 "plain_turns": 0,
                 "pending_tool_interactions_kept": plan.get("pending_tool_interactions_kept", 0),
             }
-        applied = self.transcript.apply_model_summary(plan, text)
+        if manual:
+            applied = await _finish_before_cancelling(self._checkpoint_summary(plan, text))
+            if applied["status"] == "kept_original":
+                applied.setdefault("reason", "summary_did_not_shrink_context")
+        else:
+            applied = self.transcript.apply_model_summary(plan, text)
         after_view = self.projector.view_length()
         if applied["status"] == "applied":
             self._note(
@@ -1509,6 +1585,41 @@ class LLMActor:
             )
         else:
             self._note(f"context  kept original  {after_view:,}/{self.context_limit:,}")
+        return applied
+
+    async def _checkpoint_summary(self, plan: dict[str, Any], text: str) -> dict[str, Any]:
+        if self._stop:
+            return {"status": "skipped", "reason": "runtime_not_running"}
+        journal = self._journal
+        if journal is None:
+            return {"status": "skipped", "reason": "journal_unavailable"}
+
+        # Summary application replaces the active arrays. Stage the bounded
+        # archive and seen order separately so a failed commit changes nothing.
+        staged = copy(self.transcript)
+        staged.archive = staged.archive.copy()
+        staged._archive_sizes = staged._archive_sizes.copy()
+        staged._seen_order = staged._seen_order.copy()
+        applied = staged.apply_model_summary(plan, text)
+        if applied["status"] != "applied":
+            return applied
+        try:
+            await asyncio.to_thread(
+                journal.commit_activation_snapshot,
+                session_id=self.session_id,
+                activation_id=f"ctx_{uuid.uuid4().hex[:12]}",
+                status="context_compacted",
+                input_event_ids=[],
+                transcript_version=staged.version,
+                context={"compaction": applied},
+                error=None,
+                transcript_messages=staged.messages,
+                transcript_event_ids=staged.event_ids,
+                transcript_event_types=staged.event_types,
+            )
+        except Exception:
+            return {"status": "kept_original", "reason": "persistence_failed"}
+        self.transcript = self.projector.transcript = staged
         return applied
 
     async def _request_summary(self, summary_input: list[dict[str, Any]]) -> str | None:
@@ -1527,13 +1638,17 @@ class LLMActor:
             response = await self._inflight
         except asyncio.CancelledError:
             raise
-        except (ProviderError, Exception):
+        except Exception:
             return None
         finally:
             self._inflight = None
-        if not isinstance(response, ModelResponse) or response.tool_calls:
+        if (
+            not isinstance(response, ModelResponse)
+            or response.tool_calls
+            or not isinstance(response.content, str)
+        ):
             return None
-        text = (response.content or "").strip()
+        text = response.content.strip()
         if not text or len(text) > SUMMARY_RESERVE:
             return None
         return text

@@ -849,6 +849,27 @@ def test_compaction_removes_only_complete_tool_interactions() -> None:
 
 
 
+def test_context_compaction_keeps_host_observation_anchors_and_pairs_receipts() -> None:
+    transcript = Transcript()
+    for i in range(4):
+        transcript.project(Event(
+            "session", f"observation-{i}", i + 1, "runtime.observation", "host", "llm",
+            None, {"text": f"observation {i} " + "x" * 1000}, float(i),
+        ))
+        transcript.add_assistant(ModelResponse(tool_calls=[ToolCall("provider-id", "host_tool", {})]))
+        transcript.add_tool("provider-id", {"status": "accepted", "count": i, "evidence": "y" * 400})
+
+    plan = transcript.plan_compaction(current_event_ids=set(), limit=transcript.serialized_length() - 2500)
+    assert plan["pending_tool_interactions_kept"] == 0
+    assert plan["completed_tool_interactions"] == 3
+    assert plan["plain_turns"] == 2
+    result = transcript.apply_model_summary(plan, "Earlier observations and host receipts summarized.")
+    assert result["status"] == "applied"
+    assert [event_id for event_id in transcript.event_ids if event_id] == ["observation-0", "observation-3"]
+    receipts = [json.loads(message["content"]) for message in transcript.messages if message["role"] == "tool"]
+    assert [receipt["count"] for receipt in receipts] == [3]
+
+
 def test_context_compaction_reuses_summaries_for_plain_turns(workspace: Path) -> None:
     inputs = [f"message {index}: " + "x" * 2500 for index in range(8)]
 
@@ -892,6 +913,204 @@ def test_context_compaction_reuses_summaries_for_plain_turns(workspace: Path) ->
             assert "context.summary" in transcript.event_types
             assert runtime.actor.projector.view_length() <= runtime.actor.context_limit
         finally:
+            await runtime.shutdown()
+
+    asyncio.run(body())
+
+
+async def _seed_manual_compaction(runtime: Runtime) -> list[str]:
+    inputs = [f"turn {index} " + "x" * 1400 for index in range(4)]
+    for text in inputs:
+        delivery = runtime.submit_text(text)
+        assert delivery.accepted
+        activation = await runtime.wait_for_activation(input_event_id=delivery.event_id, timeout=5)
+        assert activation is not None and activation.status == "committed"
+    assert await runtime.wait_until_idle(timeout=2)
+    return inputs
+
+
+def test_manual_context_compaction_checkpoints_for_restore(workspace: Path) -> None:
+    summary = "Earlier exchanges summarized for context."
+
+    def respond(request):
+        return text_response(summary if request.purpose == "context_summary" else "Acknowledged.")
+
+    async def body() -> None:
+        settings = Settings(model="scripted", context_limit=16_000)
+        backend = ScriptedBackend(respond)
+        runtime = Runtime(settings, backend, workspace, session_id="manual", python_host=False,
+                          system_prompt="Fixed session instructions.")
+        await runtime.start()
+        try:
+            inputs = await _seed_manual_compaction(runtime)
+            before = runtime.actor.transcript.serialized_length()
+            assert len(backend.requests) == 4
+            assert runtime.actor.projector.view_length() < settings.context_limit - 900
+
+            result = await runtime.compact_context()
+
+            assert result["status"] == "applied"
+            assert result["chars_recovered"] == before - runtime.actor.transcript.serialized_length()
+            assert result["chars_recovered"] > 0
+            assert runtime.actor.activation_count == 4
+            assert len(backend.requests) == 5
+            request = backend.requests[-1]
+            assert request.purpose == "context_summary" and request.tools == []
+            summary_input = json.loads(request.messages[-1]["content"])
+            assert inputs[0] not in [message["content"] for message in summary_input]
+            assert inputs[-1] not in [message["content"] for message in summary_input]
+            expected = runtime.actor.transcript.snapshot()
+            assert any(summary in message["content"] for message in expected)
+            assert [inputs[0], inputs[-1]] == [
+                message["content"] for message in expected if message["content"] in inputs
+            ]
+        finally:
+            await runtime.shutdown()
+
+        restored = Runtime(settings, backend, workspace, session_id="manual", python_host=False,
+                           system_prompt="Fixed session instructions.")
+        try:
+            report = await restored.start(restore_transcript=True)
+            assert report is not None and report["restored"]
+            assert restored.actor.transcript.snapshot() == expected
+            assert restored.actor.activation_count == 0
+            assert len(backend.requests) == 5
+        finally:
+            await restored.shutdown()
+
+    asyncio.run(body())
+
+
+def test_manual_context_compaction_holds_admitted_input_in_order(workspace: Path) -> None:
+    async def body() -> None:
+        summarizing = asyncio.Event()
+        release = asyncio.Event()
+
+        async def respond(request):
+            if request.purpose == "context_summary":
+                summarizing.set()
+                await release.wait()
+                return text_response("Earlier exchanges summarized.")
+            return text_response("Acknowledged.")
+
+        backend = ScriptedBackend(respond)
+        runtime = _runtime(workspace, backend, context_limit=16_000)
+        await runtime.start()
+        try:
+            await _seed_manual_compaction(runtime)
+            before = runtime.actor.transcript.snapshot()
+            pending = asyncio.create_task(runtime.compact_context())
+            await asyncio.wait_for(summarizing.wait(), 2)
+            first = runtime.submit_text("First queued message.")
+            await _until(lambda: bool(runtime.actor.held), timeout=2)
+            second = runtime.submit_text("Second queued message.")
+            assert first.accepted and second.accepted
+            assert await runtime.compact_context() == {"status": "skipped", "reason": "busy"}
+            assert len(backend.requests) == 5
+            assert runtime.actor.transcript.snapshot() == before
+
+            release.set()
+            assert (await asyncio.wait_for(pending, 2))["status"] == "applied"
+            for delivery in (first, second):
+                activation = await runtime.wait_for_activation(input_event_id=delivery.event_id, timeout=5)
+                assert activation is not None and activation.status == "committed"
+            texts = _user_texts(backend.requests[-1])
+            assert texts[-2:] == ["First queued message.", "Second queued message."]
+            assert any("Earlier exchanges summarized." in text for text in texts)
+        finally:
+            release.set()
+            await runtime.shutdown()
+
+    asyncio.run(body())
+
+
+def test_manual_context_compaction_failures_keep_live_and_durable_context(
+    workspace: Path, monkeypatch
+) -> None:
+    async def body() -> None:
+        fail_summary = True
+
+        def respond(request):
+            if request.purpose == "context_summary":
+                if fail_summary:
+                    raise ProviderError("response_unknown", "summary unavailable")
+                return text_response("Earlier exchanges summarized.")
+            return text_response("Acknowledged.")
+
+        runtime = Runtime(Settings(model="scripted", context_limit=16_000), ScriptedBackend(respond),
+                          workspace, python_host=False)
+        await runtime.start()
+        try:
+            await _seed_manual_compaction(runtime)
+            transcript = runtime.actor.transcript
+            before = transcript.snapshot()
+            read_checkpoint = runtime.journal.latest_transcript_snapshot
+            session_id = runtime.bus.session_id
+            checkpoint = await asyncio.to_thread(read_checkpoint, session_id)
+
+            result = await runtime.compact_context()
+            assert result["status"] == "kept_original" and result["reason"] == "summary_failed"
+            assert runtime.actor.transcript.snapshot() == before
+            assert await asyncio.to_thread(read_checkpoint, session_id) == checkpoint
+
+            def reject_checkpoint(**kwargs):
+                assert kwargs["status"] == "context_compacted"
+                raise OSError("checkpoint storage unavailable")
+
+            fail_summary = False
+            monkeypatch.setattr(runtime.journal, "commit_activation_snapshot", reject_checkpoint)
+            result = await runtime.compact_context()
+            assert result["status"] == "kept_original" and result["reason"] == "persistence_failed"
+            assert runtime.actor.transcript is transcript
+            assert transcript.snapshot() == before
+            assert transcript.archive == []
+            assert await asyncio.to_thread(read_checkpoint, session_id) == checkpoint
+        finally:
+            await runtime.shutdown()
+
+    asyncio.run(body())
+
+
+def test_manual_context_compaction_serializes_shutdown_with_checkpoint(
+    workspace: Path, monkeypatch
+) -> None:
+    async def body() -> None:
+        runtime = Runtime(Settings(model="scripted", context_limit=16_000),
+                          ScriptedBackend(lambda _: text_response("Acknowledged.")),
+                          workspace, python_host=False)
+        await runtime.start()
+        release = threading.Event()
+        try:
+            await _seed_manual_compaction(runtime)
+            loop = asyncio.get_running_loop()
+            committing = asyncio.Event()
+            commit = runtime.journal.commit_activation_snapshot
+
+            def block_checkpoint(**kwargs):
+                assert kwargs["status"] == "context_compacted"
+                loop.call_soon_threadsafe(committing.set)
+                assert release.wait(5)
+                commit(**kwargs)
+
+            monkeypatch.setattr(runtime.journal, "commit_activation_snapshot", block_checkpoint)
+            pending = asyncio.create_task(runtime.compact_context())
+            await asyncio.wait_for(committing.wait(), 2)
+            close = asyncio.create_task(runtime.shutdown())
+            await _until(lambda: runtime._shutting, timeout=2)
+            pending.cancel()
+            assert not close.done()
+            release.set()
+            assert isinstance((await asyncio.gather(pending, return_exceptions=True))[0], asyncio.CancelledError)
+            await asyncio.wait_for(close, 2)
+
+            checkpoint = await asyncio.to_thread(
+                runtime.journal.latest_transcript_snapshot, runtime.bus.session_id
+            )
+            assert checkpoint is not None
+            assert "context.summary" in checkpoint["event_types"]
+            assert checkpoint["messages"] == runtime.actor.transcript.messages
+        finally:
+            release.set()
             await runtime.shutdown()
 
     asyncio.run(body())
